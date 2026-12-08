@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from openqasm3 import ast
 
 from memq_dqc.network import PhysicalQubit
+from memq_dqc.network.network_graph import STATE_TRANSFER_EBIT_COSTS
 from memq_dqc.preprocessing.qasm.types import CircuitQubit
 
 CAT_PROXY_X_ANNOTATION = "memq.cat_proxy_x"
@@ -87,7 +88,8 @@ class Op:
         Returns:
             ``None`` for non-remote operations. For remote two-qubit gates,
             returns one pair of physical communication qubits. For ``rswap``,
-            returns two physical communication-qubit pairs.
+            returns two physical communication-qubit pairs, and one for
+            ``teleport``.
 
         Raises:
             ValueError: If a remote operation does not contain the expected
@@ -96,7 +98,7 @@ class Op:
         if not self.is_remote:
             return None
 
-        expected_pairs = 2 if self.name == "rswap" else 1
+        expected_pairs = STATE_TRANSFER_EBIT_COSTS.get(self.name, 1)
         expected_qubits = 2 + (2 * expected_pairs)
         if len(self.qubits) != expected_qubits:
             raise ValueError(

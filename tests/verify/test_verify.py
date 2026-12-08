@@ -173,8 +173,9 @@ rcp(pi / 4) q0[0], q1[1], c0[0], c1[0];
 rcry(pi / 8) q0[0], q1[1], c0[0], c1[0];
 rcz q0[1], q1[0], c0[0], c1[0];
 rswap q0[0], q1[0], c0[0], c1[0];
+teleport q0[1], q1[1], c0[0], c1[0];
 """
-    assert manual_cost_verification(qasm) == 6
+    assert manual_cost_verification(qasm) == 7
 
 
 def test_manual_cost_verification_returns_zero_for_no_remote_ops() -> None:

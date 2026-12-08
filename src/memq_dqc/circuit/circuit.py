@@ -29,6 +29,7 @@ from memq_dqc.circuit.dag.distributed import (
 )
 from memq_dqc.circuit.dag.remap import _circuit_qubit_to_physical_qubit
 from memq_dqc.circuit.op import Op
+from memq_dqc.network.network_graph import STATE_TRANSFER_EBIT_COSTS
 from memq_dqc.preprocessing.qasm.cleaning import extract_cleaned_statements
 from memq_dqc.preprocessing.qasm.io import load_qasm_program
 from memq_dqc.preprocessing.qasm.types import (
@@ -44,7 +45,9 @@ if TYPE_CHECKING:
     from memq_dqc.network import NetworkGraph, PhysicalQubit
     from memq_dqc.partition.partitioner import QPU
 
-_REMOTE_OP_NAMES = frozenset({"rcx", "rcp", "rcry", "rcz", "rswap"})
+_REMOTE_OP_NAMES = frozenset(
+    {"rcx", "rcp", "rcry", "rcz", *STATE_TRANSFER_EBIT_COSTS}
+)
 EbitPair: TypeAlias = tuple["PhysicalQubit", "PhysicalQubit"]
 EbitAssignment: TypeAlias = tuple[EbitPair, ...]
 EbitCandidatesByOpId: TypeAlias = dict[int, tuple[EbitAssignment, ...]]
@@ -431,10 +434,8 @@ def _build_ebit_candidates_by_op_id(
 def _expected_ebit_pair_count(ops: list[Op], op_index: int) -> int:
     """Return the number of EPR pairs consumed by an EPR-backed operation."""
     op = ops[op_index]
-    if op.name == "rswap":
-        # A remote swap teleports both states, one e-bit pair each.
-        return 2
-    return 1
+    # One pair per teleported state; cat-entangled gates use one pair.
+    return STATE_TRANSFER_EBIT_COSTS.get(op.name, 1)
 
 
 def _remote_ebit_candidates(
@@ -463,10 +464,8 @@ def _remote_ebit_candidates(
     )
     if expected_pairs is not None:
         expected_pair_count = expected_pairs
-    elif op.name == "rswap":
-        expected_pair_count = 2
     else:
-        expected_pair_count = 1
+        expected_pair_count = STATE_TRANSFER_EBIT_COSTS.get(op.name, 1)
     if expected_pair_count == 1:
         return tuple((pair,) for pair in pairs)
 

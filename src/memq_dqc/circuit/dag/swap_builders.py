@@ -89,6 +89,31 @@ def _build_rswap_statement_from_positions(
     )
 
 
+def _build_teleport_statement_from_positions(
+    src: tuple[int, int],
+    dst: tuple[int, int],
+    network: NetworkGraph,
+) -> CleanedQuantumGate:
+    """Build a one-way ``teleport`` between directly linked QPUs.
+
+    Moves the state at ``src`` into the free slot ``dst`` using one e-bit
+    pair. Like ``rswap`` it is standalone, never wrapped in cat-entanglement.
+    """
+    node, qubits, _ = _build_swap_gate(
+        SwapOp(q0=-1, q1=-1, pos0=src, pos1=dst),
+        network,
+        name="teleport",
+        num_pairs=1,
+    )
+    return CleanedQuantumGate(
+        statement_type=ast.QuantumGate,
+        node=node,
+        is_op=True,
+        name="teleport",
+        qubits=qubits,
+    )
+
+
 def _build_rswap_statements_for_swap(
     swap: SwapOp,
     network: NetworkGraph,
@@ -220,24 +245,30 @@ def _routed_swap_positions(
 def _build_swap_gate(
     swap: SwapOp,
     network: NetworkGraph,
+    *,
+    name: str = "rswap",
+    num_pairs: int = 2,
 ) -> tuple[
     ast.QuantumGate,
     list[CircuitQubit],
     list[tuple[PhysicalQubit, PhysicalQubit]],
 ]:
-    """Build an ``rswap`` gate node and logical-qubit payload.
+    """Build a state-transfer gate node and logical-qubit payload.
 
     Args:
-        swap: Swap operation describing two physical positions.
+        swap: Operation describing the two physical positions involved.
         network: Network graph used to resolve communication pairs.
+        name: Gate name, ``"rswap"`` or ``"teleport"``.
+        num_pairs: Disjoint communication pairs the gate consumes: two for
+            ``rswap``, one for a one-way ``teleport``.
 
     Returns:
-        AST gate node, cleaned logical qubits for the swap, and selected
+        AST gate node, cleaned logical qubits for the gate, and selected
         communication pairs.
 
     Raises:
-        ValueError: If fewer than two disjoint communication pairs are
-            available for state teleportation.
+        ValueError: If fewer than ``num_pairs`` disjoint communication pairs
+            are available for state teleportation.
     """
     q0_qpu, q0_slot = swap.pos0
     q1_qpu, q1_slot = swap.pos1
@@ -260,12 +291,12 @@ def _build_swap_gate(
             continue
         selected_pairs.append(comm_pair)
         used_comm_qubits.update({comm_a, comm_b})
-        if len(selected_pairs) == 2:
+        if len(selected_pairs) == num_pairs:
             break
-    if len(selected_pairs) < 2:
+    if len(selected_pairs) < num_pairs:
         raise ValueError(
             "State teleportation not supported - currently requires "
-            "2 e-bit pairs."
+            f"{num_pairs} e-bit pair{'s' if num_pairs > 1 else ''}."
         )
 
     comm_qubits = [
@@ -279,7 +310,7 @@ def _build_swap_gate(
         clone_statement_node(
             ast.QuantumGate(
                 modifiers=[],
-                name=ast.Identifier("rswap"),
+                name=ast.Identifier(name),
                 arguments=[],
                 qubits=[_to_ast_qubit_ref(qubit) for qubit in qubits],
             )

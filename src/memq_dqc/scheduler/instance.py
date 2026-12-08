@@ -52,7 +52,9 @@ JSONValue: TypeAlias = (
     | dict[str, "JSONValue"]
 )
 
-ResourceType: TypeAlias = Literal["computation", "communication", "link"]
+ResourceType: TypeAlias = Literal[
+    "computation", "communication", "memory", "link"
+]
 
 
 @dataclass(frozen=True, slots=True)

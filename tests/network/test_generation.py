@@ -16,6 +16,7 @@ import json
 import math
 import re
 
+import networkx as nx
 import pytest
 
 from memq_dqc import Compiler
@@ -142,3 +143,57 @@ def test_generated_networks_compile_correctly(tmp_path, arrangement):
 def test_rejects_invalid_parameters(args, kwargs, message):
     with pytest.raises(ValueError, match=message):
         generate_network(*args, **kwargs)
+
+
+@pytest.mark.parametrize("intra_qpu", ["nearest_neighbor", "all_to_all"])
+def test_memory_qubits_load_and_reach_a_communication_qubit(
+    tmp_path, intra_qpu
+):
+    network = generate_network(
+        2, 4, intra_qpu=intra_qpu, memory_qubits_per_qpu=3
+    )
+    validate_network(network)
+    path = tmp_path / "net.json"
+    path.write_text(json.dumps(network))
+
+    graph = NetworkGraph(str(path))
+
+    assert graph.mem_qubits_per_qpu() == [3, 3]
+    assert graph.comp_qubits_per_qpu() == [4, 4]
+    assert graph.num_mem_qubits == 6
+    memory = [q for q, t in graph.qubit_type_map.items() if t == "memory"]
+    assert all(q.is_memory and q.label.startswith("m_") for q in memory)
+    comm = [q for q in graph.qubit_type_map if q.is_communication]
+    for qubit in memory:
+        assert any(
+            q.qpu_id == qubit.qpu_id and nx.has_path(graph.graph, qubit, q)
+            for q in comm
+        )
+
+
+def test_zero_memory_matches_a_network_without_memory():
+    assert generate_network(3, 4, memory_qubits_per_qpu=0) == (
+        generate_network(3, 4)
+    )
+
+
+def test_rejects_negative_memory_qubits():
+    with pytest.raises(ValueError, match="memory_qubits_per_qpu"):
+        generate_network(2, 4, memory_qubits_per_qpu=-1)
+
+
+def test_memory_qubits_per_qpu_accepts_one_count_per_qpu(tmp_path):
+    network = generate_network(3, 4, memory_qubits_per_qpu=[2, 0, 1])
+    validate_network(network)
+    path = tmp_path / "net.json"
+    path.write_text(json.dumps(network))
+    assert NetworkGraph(str(path)).mem_qubits_per_qpu() == [2, 0, 1]
+    assert generate_network(3, 4, memory_qubits_per_qpu=[1, 1, 1]) == (
+        generate_network(3, 4, memory_qubits_per_qpu=1)
+    )
+
+
+@pytest.mark.parametrize("bad", [[1, 1], [1, -1, 0]])
+def test_rejects_bad_per_qpu_memory_counts(bad):
+    with pytest.raises(ValueError, match="memory_qubits_per_qpu"):
+        generate_network(3, 4, memory_qubits_per_qpu=bad)
