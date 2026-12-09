@@ -95,6 +95,8 @@ changes are always listed under **Changed** or **Removed**.
 - `tests/test_benchmark_epr_regression.py`, pinning EPR cost across three
   circuits, four topologies, and four deterministic partitioners, so a
   regression in e-bit accounting fails a test rather than a figure.
+- **Memory qubits**, a storage-only role in network topologies. `memq_dqc.network.generate_network` accepts `memory_qubits_per_qpu` as a uniform count or per-QPU counts. The optional `memory` list leaves existing topologies unchanged when omitted.
+- `teleport`, a one-way state-transfer operation that costs one e-bit per hop. Cost accounting, scheduler timing, and verification now recognize it, RSWAP retains its existing two-e-bit cost.
 
 ### Fixed
 
