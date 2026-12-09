@@ -174,6 +174,32 @@ def test_remote_swap_duration_is_two_state_teleports() -> None:
     )
 
 
+def test_teleport_takes_one_state_teleport_time() -> None:
+    timing = _load_scheduler_timing_model(SchedulerHardwareProfile())
+    teleport = Op(
+        op_id=0,
+        statement_id=0,
+        name="teleport",
+        is_remote=True,
+        qubits=(
+            CircuitQubit(register_name="q0", index=0),
+            CircuitQubit(register_name="q1", index=0),
+            CircuitQubit(register_name="c0", index=0),
+            CircuitQubit(register_name="c1", index=0),
+        ),
+        node=ast.QuantumGate(
+            modifiers=[],
+            name=ast.Identifier("teleport"),
+            arguments=[],
+            qubits=[],
+        ),
+    )
+
+    assert _operation_duration(teleport, timing) == pytest.approx(
+        timing.state_teleport_time
+    )
+
+
 def test_entanglement_rate_override_flows_into_derived_timings() -> None:
     settings = load_settings()
     profile = SchedulerHardwareProfile(entanglement_rate=1e-3)

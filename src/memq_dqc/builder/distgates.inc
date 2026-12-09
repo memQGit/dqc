@@ -34,6 +34,12 @@ gate rswap q0, q1, c0a, c1a, c0b, c1b {
     U(0, 0, 0) q1;
 }
 
+// one-way state teleportation gate (placeholder)
+gate teleport q_src, q_dst, c0, c1 {
+    U(0, 0, 0) q_src;
+    U(0, 0, 0) q_dst;
+}
+
 // cat entanglement gate (placeholder)
 gate catent data_a, data_b, comm_a, comm_b {
     U(0, 0, 0) data_a;

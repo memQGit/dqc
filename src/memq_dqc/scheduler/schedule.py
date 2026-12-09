@@ -27,6 +27,7 @@ from memq_dqc._logging import StepTimer, workflow_logging
 from memq_dqc.circuit import DistributedCircuit, Op
 from memq_dqc.circuit.dag.annotated import _assign_group_ids
 from memq_dqc.network import PhysicalQubit
+from memq_dqc.network.network_graph import STATE_TRANSFER_EBIT_COSTS
 from memq_dqc.preprocessing.qasm.types import CircuitQubit
 from memq_dqc.settings import load_settings
 
@@ -904,9 +905,13 @@ def _operation_duration(op: Op, timing_model: SchedulerTimingModel) -> float:
         return timing_model.catent_time
     if op.name == "catdisent":
         return timing_model.catdisent_time
-    if op.name == "rswap":
-        # A remote swap exchanges two states, i.e. two state teleportations.
-        return 2 * timing_model.state_teleport_time
+    if op.name in STATE_TRANSFER_EBIT_COSTS:
+        # One state teleportation per e-bit pair: two for rswap, one for
+        # a one-way teleport.
+        return (
+            STATE_TRANSFER_EBIT_COSTS[op.name]
+            * timing_model.state_teleport_time
+        )
     if op.name == "measure":
         return timing_model.measurement_time
     if len(op.qubits) == 1:
@@ -927,7 +932,7 @@ def _catent_group_owners(ops: list[Op]) -> dict[int, int]:
                 owners.update(
                     (member.op_id, pending[0].op_id)
                     for member in pending
-                    if member.name != "rswap"
+                    if member.name not in STATE_TRANSFER_EBIT_COSTS
                 )
                 pending = []
     for op in ops:
@@ -962,7 +967,9 @@ def _bound_cat_group_qubits(
             )
         proxies = comm_qubits[1::2]
         return (*labels, *proxies), proxies
-    if (op.is_remote and op.name != "rswap") or op.name == "catdisent":
+    if (
+        op.is_remote and op.name not in STATE_TRANSFER_EBIT_COSTS
+    ) or op.name == "catdisent":
         return (*labels[:2], *comm_qubits), ()
     return labels, ()
 

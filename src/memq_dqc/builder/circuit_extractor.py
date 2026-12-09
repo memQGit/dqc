@@ -36,7 +36,7 @@ from memq_dqc.builder.extract_utils import (
 from memq_dqc.circuit.op import Op
 from memq_dqc.network.network_graph import (
     REMOTE_GATE_EBIT_COST,
-    REMOTE_SWAP_EBIT_COST,
+    STATE_TRANSFER_EBIT_COSTS,
 )
 from memq_dqc.partition import Partitioner
 from memq_dqc.preprocessing.qasm.types import (
@@ -317,9 +317,9 @@ def _exact_entanglement_cost(distributed: DistributedCircuit) -> float:
     in ``catent``; when e-bit assignment is deferred and communication
     operands have been stripped, one pair is required per gate.
 
-    A remote swap carries no cat-entanglement: it teleports both states and
-    always costs `REMOTE_SWAP_EBIT_COST` pairs, counted directly from
-    each emitted ``rswap``.
+    State transfers carry no cat-entanglement and are counted directly from
+    `STATE_TRANSFER_EBIT_COSTS`: each ``rswap`` teleports both states
+    (two pairs) and each one-way ``teleport`` costs one pair.
 
     Raises:
         ValueError: If a cat-entanglement pair is malformed or unmatched.
@@ -329,8 +329,8 @@ def _exact_entanglement_cost(distributed: DistributedCircuit) -> float:
     for index, statement in enumerate(distributed.statements):
         if not isinstance(statement, CleanedQuantumGate):
             continue
-        if statement.name == "rswap":
-            exact_cost += float(REMOTE_SWAP_EBIT_COST)
+        if statement.name in STATE_TRANSFER_EBIT_COSTS:
+            exact_cost += float(STATE_TRANSFER_EBIT_COSTS[statement.name])
         elif statement.name == "catent":
             if pending_catent is not None:
                 pending_index, _, _ = pending_catent

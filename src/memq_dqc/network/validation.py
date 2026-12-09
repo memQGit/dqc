@@ -26,7 +26,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-_QUBIT_TYPES = ("computation", "communication")
+_QUBIT_TYPES = ("computation", "communication", "memory")
 
 
 def validate_network(network: Mapping[str, Any]) -> None:
@@ -132,7 +132,7 @@ def _check_qubit(
     if entry.get("type") not in _QUBIT_TYPES:
         problems.append(
             f"Qubit {qubit!r} has type {entry.get('type')!r}; expected "
-            "'computation' or 'communication'."
+            "'computation', 'communication' or 'memory'."
         )
     qpu = _id(entry.get("processorId"))
     if qubit not in owner:
@@ -202,7 +202,8 @@ def _listed_qubits(listed: object) -> list[str]:
 
     Args:
         listed: A QPU's ``qubits`` value: a list of ids, or an object with
-            ``computation`` and ``communication`` id lists.
+            ``computation``, ``communication`` and optional ``memory`` id
+            lists.
 
     Returns:
         The listed qubit ids.

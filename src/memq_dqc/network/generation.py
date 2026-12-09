@@ -29,6 +29,9 @@ loads, following the same conventions as the bundled networks:
   clockwise around the grid's boundary from qubit 0.
 - With all-to-all connectivity, every pair of computation qubits is coupled
   and each communication qubit couples to every computation qubit.
+- Optional memory (storage-only) qubits: memory qubit ``k`` couples to
+  computation qubit ``k mod n`` with nearest-neighbour connectivity, or to
+  every computation qubit with all-to-all connectivity.
 
 Example:
     Generate a four-QPU ring and load it:
@@ -67,6 +70,7 @@ def generate_network(
     intra_qpu: IntraQpuConnectivity = "nearest_neighbor",
     links_per_pair: int = 2,
     coherence_time: float = 100.0,
+    memory_qubits_per_qpu: int | Sequence[int] = 0,
 ) -> dict[str, Any]:
     """Generate a network topology with identically sized QPUs.
 
@@ -85,13 +89,19 @@ def generate_network(
             routing between QPUs that are not directly linked requires.
         coherence_time: Coherence time recorded on every qubit, in
             microseconds. No current algorithm reads it.
+        memory_qubits_per_qpu: Storage-only memory qubits per QPU: one
+            ``int`` for every QPU, or one count per QPU id. With the default
+            ``0`` the output is identical to a network without memory
+            support.
 
     Returns:
         The network as a JSON-serializable dictionary, in the format
         ``NetworkGraph`` loads.
 
     Raises:
-        ValueError: If a count is below 1, the arrangement is unknown or
+        ValueError: If a count is below 1 (below 0 for
+            ``memory_qubits_per_qpu``), ``memory_qubits_per_qpu`` has the
+            wrong length, the arrangement is unknown or
             needs more QPUs, or the QPU links reference unknown QPUs,
             contain a self-link, or leave a QPU unreachable.
     """
@@ -101,6 +111,18 @@ def generate_network(
         raise ValueError("computation_qubits_per_qpu must be at least 1.")
     if links_per_pair < 1:
         raise ValueError("links_per_pair must be at least 1.")
+    memory = (
+        [memory_qubits_per_qpu] * num_qpus
+        if isinstance(memory_qubits_per_qpu, int)
+        else list(memory_qubits_per_qpu)
+    )
+    if len(memory) != num_qpus:
+        raise ValueError(
+            f"memory_qubits_per_qpu has {len(memory)} entries for "
+            f"{num_qpus} QPUs."
+        )
+    if any(count < 0 for count in memory):
+        raise ValueError("memory_qubits_per_qpu must be at least 0.")
 
     qpu_links = _qpu_links(num_qpus, arrangement)
     neighbors: dict[int, list[int]] = {qpu: [] for qpu in range(num_qpus)}
@@ -121,12 +143,18 @@ def generate_network(
         n_comm = links_per_pair * len(neighbors[qpu])
         comp_ids = [_qubit_id("q", qpu, i) for i in range(n_comp)]
         comm_ids = [_qubit_id("c", qpu, j) for j in range(n_comm)]
-        processors[str(qpu)] = {
-            "id": qpu,
-            "qubits": {"computation": comp_ids, "communication": comm_ids},
+        mem_ids = [_qubit_id("m", qpu, k) for k in range(memory[qpu])]
+        qpu_qubits: dict[str, list[str]] = {
+            "computation": comp_ids,
+            "communication": comm_ids,
         }
+        if mem_ids:
+            qpu_qubits["memory"] = mem_ids
+        processors[str(qpu)] = {"id": qpu, "qubits": qpu_qubits}
 
-        adjacency: dict[str, list[str]] = {q: [] for q in comp_ids + comm_ids}
+        adjacency: dict[str, list[str]] = {
+            q: [] for q in comp_ids + comm_ids + mem_ids
+        }
         for a, b in local_edges:
             _couple(adjacency, local_connections, comp_ids[a], comp_ids[b])
         for j, comm in enumerate(comm_ids):
@@ -136,11 +164,20 @@ def generate_network(
                 attached = [comp_ids[boundary[j * len(boundary) // n_comm]]]
             for comp in attached:
                 _couple(adjacency, local_connections, comm, comp)
+        for k, mem in enumerate(mem_ids):
+            if intra_qpu == "all_to_all":
+                attached = comp_ids
+            else:
+                attached = [comp_ids[k % n_comp]]
+            for comp in attached:
+                _couple(adjacency, local_connections, mem, comp)
 
-        for index, qubit in enumerate(comp_ids + comm_ids):
+        types = ["computation"] * n_comp + ["communication"] * n_comm
+        types += ["memory"] * len(mem_ids)
+        for index, qubit in enumerate(comp_ids + comm_ids + mem_ids):
             qubits[qubit] = _qubit_entry(
                 qubit,
-                "computation" if index < n_comp else "communication",
+                types[index],
                 qpu,
                 index,
                 sorted(adjacency[qubit], key=_qubit_sort_key),
@@ -318,7 +355,8 @@ def _qubit_id(prefix: str, qpu: int, index: int) -> str:
     """Return a qubit id such as ``q_0_3`` or ``c_1_0``.
 
     Args:
-        prefix: ``"q"`` for computation or ``"c"`` for communication.
+        prefix: ``"q"`` for computation, ``"c"`` for communication or
+            ``"m"`` for memory.
         qpu: Owning QPU id.
         index: Index among the QPU's qubits of that type.
 
@@ -328,8 +366,8 @@ def _qubit_id(prefix: str, qpu: int, index: int) -> str:
     return f"{prefix}_{qpu}_{index}"
 
 
-def _qubit_sort_key(qubit: str) -> tuple[bool, int]:
-    """Order computation qubits before communication qubits, then by index.
+def _qubit_sort_key(qubit: str) -> tuple[int, int]:
+    """Order computation, then communication, then memory qubits, by index.
 
     Args:
         qubit: A qubit id built by ``_qubit_id``.
@@ -338,7 +376,7 @@ def _qubit_sort_key(qubit: str) -> tuple[bool, int]:
         A sort key.
     """
     prefix, _, index = qubit.split("_")
-    return prefix == "c", int(index)
+    return "qcm".index(prefix), int(index)
 
 
 def _qubit_entry(
@@ -353,7 +391,7 @@ def _qubit_entry(
 
     Args:
         qubit: Qubit id.
-        qubit_type: ``"computation"`` or ``"communication"``.
+        qubit_type: ``"computation"``, ``"communication"`` or ``"memory"``.
         qpu: Owning QPU id.
         local_index: Position of the qubit within its QPU.
         local_connections: Ids of locally coupled qubits.

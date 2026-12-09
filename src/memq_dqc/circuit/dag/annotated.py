@@ -50,6 +50,7 @@ from openqasm3 import ast
 
 from memq_dqc.circuit.dag.distributed import _REMOTE_GATE_NAMES
 from memq_dqc.network import PhysicalQubit
+from memq_dqc.network.network_graph import STATE_TRANSFER_EBIT_COSTS
 
 if TYPE_CHECKING:
     from os import PathLike
@@ -60,7 +61,7 @@ if TYPE_CHECKING:
 
 _SCHEMA_VERSION = 1
 _GRAPH_TYPE = "distributed_dag"
-_REMOTE_DATA_GATE_NAMES = _REMOTE_GATE_NAMES - {"rswap"}
+_REMOTE_DATA_GATE_NAMES = _REMOTE_GATE_NAMES - STATE_TRANSFER_EBIT_COSTS.keys()
 
 
 def build_annotated_dag(distributed: DistributedCircuit) -> nx.DiGraph:
@@ -174,7 +175,7 @@ def _op_type(op: Op) -> str:
     name = op.name
     if name in _REMOTE_DATA_GATE_NAMES:
         return "remote_gate"
-    if name == "rswap":
+    if name in STATE_TRANSFER_EBIT_COSTS:
         return "remote_swap"
     if name == "catent":
         return "epr_generation"
@@ -235,7 +236,7 @@ def _assign_group_ids(ops: list[Op]) -> dict[int, int | None]:
                 completed_groups.add(current_group)
             current_group = None
             current_control = None
-        elif op.name == "rswap":
+        elif op.name in STATE_TRANSFER_EBIT_COSTS:
             group_by_op_id[op.op_id] = None
         elif op.is_remote or op.cat_proxy_x:
             group_by_op_id[op.op_id] = current_group

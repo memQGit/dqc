@@ -51,6 +51,7 @@ from memq_dqc.circuit.dag.swap_builders import (
     _validate_local_swap_pair,
 )
 from memq_dqc.circuit.op import CAT_PROXY_X_ANNOTATION, Op
+from memq_dqc.network.network_graph import STATE_TRANSFER_EBIT_COSTS
 from memq_dqc.preprocessing.qasm.ast_utils import clone_statement_node
 from memq_dqc.preprocessing.qasm.types import (
     CircuitQubit,
@@ -65,7 +66,9 @@ if TYPE_CHECKING:
     from memq_dqc.network import NetworkGraph
     from memq_dqc.partition.partitioner import QPU
 
-_REMOTE_GATE_NAMES = frozenset({"rcx", "rcp", "rcry", "rcz", "rswap"})
+_REMOTE_GATE_NAMES = frozenset(
+    {"rcx", "rcp", "rcry", "rcz", *STATE_TRANSFER_EBIT_COSTS}
+)
 _DEFERRED_EBIT_GATE_NAMES = _REMOTE_GATE_NAMES | {"catent", "catdisent"}
 
 
@@ -693,7 +696,7 @@ def _split_groupable_remote_gate(
     if (
         catent.name != "catent"
         or remote_gate.name not in _REMOTE_GATE_NAMES
-        or remote_gate.name == "rswap"
+        or remote_gate.name in STATE_TRANSFER_EBIT_COSTS
         or catdisent.name != "catdisent"
     ):
         return None
@@ -785,4 +788,8 @@ def count_remote_gates(
     Returns:
         The number of operations tagged as remote gates.
     """
-    return sum(1 for op in ops if op.name in _REMOTE_GATE_NAMES - {"rswap"})
+    return sum(
+        1
+        for op in ops
+        if op.name in _REMOTE_GATE_NAMES - STATE_TRANSFER_EBIT_COSTS.keys()
+    )

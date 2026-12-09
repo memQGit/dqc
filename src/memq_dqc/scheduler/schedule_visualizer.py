@@ -28,6 +28,7 @@ from matplotlib.patches import Patch, Rectangle
 from matplotlib.ticker import MultipleLocator
 from matplotlib.transforms import ScaledTranslation, Transform
 
+from memq_dqc.network.network_graph import STATE_TRANSFER_EBIT_COSTS
 from memq_dqc.scheduler.schedule import (
     EntanglementGeneration,
     OperationSchedule,
@@ -309,7 +310,7 @@ def _pretty_role(op: ScheduleEvent) -> str:
     name = op.name.lower()
     if name in _RESERVED_OP_NAMES:
         return "reserved"
-    if name == "rswap":
+    if name in STATE_TRANSFER_EBIT_COSTS:
         return "swap"
     if op.is_remote:
         return "remote"
@@ -676,7 +677,7 @@ def _operation_fill(op: ScheduleEvent, style: _GanttStyle) -> str:
         if not op.was_used:
             return style.entanglement_unused_fill
         return style.entanglement_fill
-    if op.name == "rswap":
+    if op.name in STATE_TRANSFER_EBIT_COSTS:
         return style.swap_fill
     if op.is_remote:
         return style.remote_fill

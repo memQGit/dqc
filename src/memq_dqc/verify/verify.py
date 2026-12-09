@@ -31,6 +31,8 @@ from memq_dqc.circuit.op import CAT_PROXY_X_ANNOTATION
 from memq_dqc.network.network_graph import (
     REMOTE_GATE_EBIT_COST,
     REMOTE_SWAP_EBIT_COST,
+    STATE_TELEPORT_EBIT_COST,
+    STATE_TRANSFER_EBIT_COSTS,
 )
 from memq_dqc.preprocessing.qasm import (
     dump_qasm_program,
@@ -49,6 +51,7 @@ logger = logging.getLogger(__name__)
 
 _REMOTE_OPERATION_COSTS: dict[str, int] = {
     "rswap": REMOTE_SWAP_EBIT_COST,
+    "teleport": STATE_TELEPORT_EBIT_COST,
     "rcp": REMOTE_GATE_EBIT_COST,
     "rcry": REMOTE_GATE_EBIT_COST,
     "rcx": REMOTE_GATE_EBIT_COST,
@@ -500,8 +503,9 @@ def dist_to_mono_program(dist_program: ast.Program) -> ast.Program:
             elif name == "rcz":
                 stmt = rename_quantum_gate(stmt, "cz")
                 stmt.qubits = non_comm_qubits(stmt.qubits)[:2]
-            # replace RSWAP w/ SWAP
-            elif name == "rswap":
+            # replace RSWAP w/ SWAP; a teleport into a free (|0>) slot acts
+            # on the logical state like a swap with that empty slot
+            elif name in STATE_TRANSFER_EBIT_COSTS:
                 stmt = rename_quantum_gate(stmt, "swap")
                 stmt.qubits = non_comm_qubits(stmt.qubits)[:2]
             # drop cat-entanglement scaffolding around remote operations
@@ -530,6 +534,7 @@ def manual_cost_verification(qasm: str) -> int:
 
     Costs are in e-bit pairs:
         ``rswap`` costs `REMOTE_SWAP_EBIT_COST` (two teleportations).
+        ``teleport`` costs `STATE_TELEPORT_EBIT_COST` (one teleportation).
         ``rcp``, ``rcry``, ``rcx``, and ``rcz`` each cost
         `REMOTE_GATE_EBIT_COST`.
 
