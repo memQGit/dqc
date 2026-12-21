@@ -10,6 +10,33 @@ changes are always listed under **Changed** or **Removed**.
 
 ## [Unreleased]
 
+### Added
+
+- Opt-in entanglement-swapped routing for gates between QPUs that share
+  exactly one neighbour (#117). `Compiler.compile(remote_routing=
+  "entanglement_swap")` lowers such a gate to a new `eswap` operation
+  followed by the usual `catent` / remote gate / `catdisent`, with the
+  `catent` annotated `@memq.swapped_pair` to mark that it generates no pair
+  of its own. The
+  intermediary Bell-measures one elementary pair from each link, the far
+  endpoint applies the X/Z corrections, and the gate consumes the delivered
+  end-to-end pair. This costs 2 e-bit pairs instead of 3, needs only one
+  pair per link, keeps both operands where they were, and uses no
+  computation qubit on the intermediary. The intermediary's two link
+  communication qubits must share a local coupling; otherwise, and for
+  longer routes, the existing movement route is used. The default,
+  `remote_routing="movement"`, is unchanged. Both schedulers consume the
+  delivered pair without generating another. The DES schedulers treat a
+  delivered pair as being as old as its older elementary pair: a swap that
+  could not finish before that pair expires is held back while the stale
+  pair is discarded and regenerated, and an EPR lifetime shorter than one
+  swap is rejected up front.
+  `NetworkGraph.get_entanglement_swap_options` and
+  `supports_entanglement_swap` expose feasibility, and
+  `remote_gate_ebit_cost` accepts `remote_routing`. Swapped gates are not
+  gate-grouped, need `ebit_assignment=True`, and cannot yet be exported as
+  a scheduling instance.
+
 ### Fixed
 
 - Distributed compilation now rejects input OpenQASM `if`/`else` with

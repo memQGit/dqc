@@ -138,7 +138,7 @@ class InteractionPartitioner(BasePartitioner):
         def _remote_ebit_multiplier(part_a: int, part_b: int) -> float:
             qpu_a = network_qpu_ids[part_a]
             qpu_b = network_qpu_ids[part_b]
-            return float(self.network.remote_gate_ebit_cost(qpu_a, qpu_b))
+            return float(self._remote_gate_ebit_cost(qpu_a, qpu_b))
 
         self.windows = windows
         qpus = [QPU(id=qpu_id) for qpu_id in network_qpu_ids]

@@ -29,6 +29,7 @@ from qiskit_aer import AerSimulator
 from memq_dqc._logging import StepTimer, workflow_logging
 from memq_dqc.circuit.op import CAT_PROXY_X_ANNOTATION
 from memq_dqc.network.network_graph import (
+    ENTANGLEMENT_SWAP_EBIT_COST,
     REMOTE_GATE_EBIT_COST,
     REMOTE_SWAP_EBIT_COST,
 )
@@ -48,6 +49,7 @@ from memq_dqc.preprocessing.qasm.ast_utils import (
 logger = logging.getLogger(__name__)
 
 _REMOTE_OPERATION_COSTS: dict[str, int] = {
+    "eswap": ENTANGLEMENT_SWAP_EBIT_COST,
     "rswap": REMOTE_SWAP_EBIT_COST,
     "rcp": REMOTE_GATE_EBIT_COST,
     "rcry": REMOTE_GATE_EBIT_COST,
@@ -437,9 +439,9 @@ def dist_to_mono_circuit(dist_circuit_path: str) -> str:
     - replacing remote operations with their local equivalents (``rcx`` ->
       ``cx``, ``rcp`` -> ``cp``, ``rcry`` -> ``cry``, ``rcz`` -> ``cz``,
       ``rswap`` -> ``swap``), keeping only the two data-qubit operands;
-    - dropping the cat-entanglement scaffolding (``catent`` / ``catdisent``)
-      that wraps remote operations, since the local equivalents need no
-      shared entanglement;
+    - dropping the entanglement scaffolding (``eswap`` / ``catent`` /
+      ``catdisent``) that supplies and wraps remote operations, since the
+      local equivalents need no shared entanglement;
     - removing communication-qubit (``c*``) declarations and any remaining
       gates that act on communication qubits;
     - dropping the custom ``distgates.inc`` include, which is no longer
@@ -504,8 +506,8 @@ def dist_to_mono_program(dist_program: ast.Program) -> ast.Program:
             elif name == "rswap":
                 stmt = rename_quantum_gate(stmt, "swap")
                 stmt.qubits = non_comm_qubits(stmt.qubits)[:2]
-            # drop cat-entanglement scaffolding around remote operations
-            elif name in ("catent", "catdisent"):
+            # drop entanglement scaffolding around remote operations
+            elif name in ("catent", "catdisent", "eswap"):
                 continue
             elif any(is_comm_qubit_reference(qubit) for qubit in stmt.qubits):
                 continue
@@ -532,6 +534,9 @@ def manual_cost_verification(qasm: str) -> int:
         ``rswap`` costs `REMOTE_SWAP_EBIT_COST` (two teleportations).
         ``rcp``, ``rcry``, ``rcx``, and ``rcz`` each cost
         `REMOTE_GATE_EBIT_COST`.
+        ``eswap`` costs `ENTANGLEMENT_SWAP_EBIT_COST`: the one elementary
+        pair it needs beyond the pair already charged to the remote gate it
+        supplies.
 
     Args:
         qasm: OpenQASM source code to analyze.

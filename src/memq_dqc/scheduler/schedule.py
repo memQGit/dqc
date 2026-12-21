@@ -473,6 +473,21 @@ class SchedulerTimingModel:
         )
 
     @property
+    def entanglement_swap_time(self) -> float:
+        """Return the derived entanglement-swap duration.
+
+        The Bell measurement costs a two-qubit gate, a single-qubit gate,
+        and one measurement round on both intermediary qubits. The far end
+        then applies up to two single-qubit corrections. As for the other
+        derived operations, classical feed-forward latency is not modelled.
+        """
+        return (
+            self.local_two_qubit_gate_time
+            + (3 * self.local_one_qubit_gate_time)
+            + self.measurement_time
+        )
+
+    @property
     def catent_time(self) -> float:
         """Return the derived cat-entangling operation duration."""
         return (
@@ -907,6 +922,8 @@ def _operation_duration(op: Op, timing_model: SchedulerTimingModel) -> float:
     if op.name == "rswap":
         # A remote swap exchanges two states, i.e. two state teleportations.
         return 2 * timing_model.state_teleport_time
+    if op.name == "eswap":
+        return timing_model.entanglement_swap_time
     if op.name == "measure":
         return timing_model.measurement_time
     if len(op.qubits) == 1:

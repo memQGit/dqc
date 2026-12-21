@@ -20,13 +20,21 @@ from typing import TYPE_CHECKING, cast
 
 from openqasm3 import ast
 
-from memq_dqc.circuit.dag.entanglement import _build_entanglement_statements
+from memq_dqc.circuit.dag.entanglement import (
+    _build_entanglement_statements,
+    _build_entanglement_swap_statement,
+)
 from memq_dqc.circuit.dag.remap import (
     _circuit_qubit_to_physical_qubit,
     _order_comm_pair,
     _physical_to_circuit_qubit,
     _qpu_id_from_register_name,
     _to_ast_qubit_ref,
+)
+from memq_dqc.circuit.dag.route_plan import (
+    RoutePlan,
+    RouteStrategy,
+    order_route_plans,
 )
 from memq_dqc.circuit.dag.swap_builders import (
     PlacementSwap,
@@ -35,6 +43,7 @@ from memq_dqc.circuit.dag.swap_builders import (
     _candidate_comp_slots_for_qpu,
     _validate_local_swap_pair,
 )
+from memq_dqc.circuit.op import SWAPPED_PAIR_ANNOTATION
 from memq_dqc.preprocessing.qasm.ast_utils import rename_quantum_gate
 from memq_dqc.preprocessing.qasm.types import (
     CircuitQubit,
@@ -45,6 +54,7 @@ from memq_dqc.preprocessing.qasm.types import (
 if TYPE_CHECKING:
     from memq_dqc.circuit.dag.link_selector import LinkSelector
     from memq_dqc.network import NetworkGraph, PhysicalQubit
+    from memq_dqc.network.network_graph import RemoteRouting
 
 
 _REMOTE_TWO_QUBIT_GATE_NAME_MAP = {
@@ -53,6 +63,11 @@ _REMOTE_TWO_QUBIT_GATE_NAME_MAP = {
     "cry": "rcry",
     "cz": "rcz",
     "swap": "rswap",
+}
+# A swapped Bell pair feeds a cat-entangled gate. A source-level swap lowers
+# to state teleportation instead, which needs two pairs on one direct link.
+_SWAPPED_PAIR_GATE_NAMES = frozenset(_REMOTE_TWO_QUBIT_GATE_NAME_MAP) - {
+    "swap"
 }
 
 
@@ -80,7 +95,49 @@ def _build_remote_gate_statements(
         network,
         link_selector,
     )
+    return _build_remote_gate_statements_on_pair(
+        statement=statement,
+        mapped_node=mapped_node,
+        network_qubit_a=network_qubit_a,
+        network_qubit_b=network_qubit_b,
+        gate_qubits=gate_qubits,
+        network=network,
+        raw_comm_pair=raw_comm_pair,
+        local_paths=local_paths,
+    )
 
+
+def _build_remote_gate_statements_on_pair(
+    statement: CleanedQuantumGate,
+    mapped_node: ast.Statement,
+    network_qubit_a: PhysicalQubit,
+    network_qubit_b: PhysicalQubit,
+    gate_qubits: list[CircuitQubit],
+    network: NetworkGraph,
+    raw_comm_pair: tuple[PhysicalQubit, PhysicalQubit],
+    local_paths: tuple[list[PhysicalQubit], list[PhysicalQubit]],
+    swap_links: tuple[tuple[PhysicalQubit, PhysicalQubit], ...] | None = None,
+) -> tuple[list[CleanedStatement], int, list[PlacementSwap]]:
+    """Build one remote gate on an already chosen communication pair.
+
+    Args:
+        statement: The source two-qubit gate.
+        mapped_node: Its AST node with operands mapped to physical qubits.
+        network_qubit_a: Physical qubit holding the first operand.
+        network_qubit_b: Physical qubit holding the second operand.
+        gate_qubits: The gate operands in schedule space.
+        network: Network graph used to resolve communication pairs.
+        raw_comm_pair: The communication qubits the gate's Bell pair sits on.
+        local_paths: Local path from each operand to its communication
+            qubit.
+        swap_links: When the Bell pair is delivered by entanglement
+            swapping, the elementary links that supply it. ``None`` when
+            ``raw_comm_pair`` is itself a physical link.
+
+    Returns:
+        The emitted statements, the number of local swaps among them, and
+        the physical position swaps they perform.
+    """
     # The remote gate acts on the last computation qubit before each
     # communication qubit, after any local swaps have been applied.
     updated_gate_qubit_a = (
@@ -174,6 +231,19 @@ def _build_remote_gate_statements(
         (comm_pair,),
     )
 
+    if swap_links is not None:
+        # The catent consumes the pair this swap delivers instead of
+        # generating one. It is marked as such, and the swap comes
+        # immediately before it.
+        cast(ast.QuantumGate, cat_ent_gate.node).annotations.append(
+            ast.Annotation(SWAPPED_PAIR_ANNOTATION)
+        )
+        gate_statements.append(
+            _build_entanglement_swap_statement(
+                remote_gate_qubits[:2],
+                swap_links,
+            )
+        )
     gate_statements.append(cat_ent_gate)
     gate_statements.append(remote_gate_statement)
     gate_statements.append(cat_disent_gate)
@@ -243,6 +313,140 @@ def _is_non_routable_direct_remote_gate_error(error: ValueError) -> bool:
     )
 
 
+def _route_plans(
+    statement: CleanedQuantumGate,
+    gate_qubits: list[CircuitQubit],
+    network: NetworkGraph,
+    remote_routing: RemoteRouting,
+) -> list[RoutePlan]:
+    """Return route plans for a nonadjacent remote gate, most preferred first.
+
+    Under ``"movement"``, and whenever no swapped pair is feasible, these are
+    the two data-movement plans in operand order, exactly as the builder has
+    always tried them.
+    """
+    network_qubits = (
+        _circuit_qubit_to_physical_qubit(gate_qubits[0]),
+        _circuit_qubit_to_physical_qubit(gate_qubits[1]),
+    )
+    movement_plans = [
+        _plan_movement(network_qubits, network, moving_operand_idx)
+        for moving_operand_idx in (0, 1)
+    ]
+    swap_plan = (
+        _plan_entanglement_swap(statement, network_qubits, network)
+        if remote_routing == "entanglement_swap"
+        else None
+    )
+    return order_route_plans(movement_plans, swap_plan)
+
+
+def _plan_movement(
+    network_qubits: tuple[PhysicalQubit, PhysicalQubit],
+    network: NetworkGraph,
+    moving_operand_idx: int,
+) -> RoutePlan:
+    """Plan moving one operand next to the other with remote swaps."""
+    try:
+        qpu_path = network.get_qpu_route(
+            network_qubits[moving_operand_idx].qpu_id,
+            network_qubits[1 - moving_operand_idx].qpu_id,
+        )
+    except ValueError as no_route_error:
+        return RoutePlan(
+            strategy=RouteStrategy.MOVEMENT,
+            qpu_path=(),
+            moving_operand_idx=moving_operand_idx,
+            infeasible_reason=str(no_route_error),
+        )
+    return RoutePlan(
+        strategy=RouteStrategy.MOVEMENT,
+        qpu_path=tuple(qpu_path),
+        moving_operand_idx=moving_operand_idx,
+    )
+
+
+def _plan_entanglement_swap(
+    statement: CleanedQuantumGate,
+    network_qubits: tuple[PhysicalQubit, PhysicalQubit],
+    network: NetworkGraph,
+) -> RoutePlan | None:
+    """Plan a swapped Bell pair through one intermediary QPU, if feasible.
+
+    Returns ``None`` when the gate cannot run on a swapped pair or when no
+    intermediary has the links and the Bell-measurement coupling required.
+    Among feasible options the one needing the fewest local swaps wins,
+    with deterministic label tie-breaking.
+    """
+    if statement.name not in _SWAPPED_PAIR_GATE_NAMES:
+        return None
+    options = [
+        option
+        for option in network.get_entanglement_swap_options(*network_qubits)
+        if _remote_local_paths_are_valid(option[2])
+    ]
+    if not options:
+        return None
+    _, links, local_paths = options[0]
+    return RoutePlan(
+        strategy=RouteStrategy.ENTANGLEMENT_SWAP,
+        qpu_path=(
+            network_qubits[0].qpu_id,
+            links[0][1].qpu_id,
+            network_qubits[1].qpu_id,
+        ),
+        links=links,
+        local_paths=(tuple(local_paths[0]), tuple(local_paths[1])),
+    )
+
+
+def _lower_route_plan(
+    plan: RoutePlan,
+    statement: CleanedQuantumGate,
+    mapped_node: ast.Statement,
+    gate_qubits: list[CircuitQubit],
+    circuit_qubit_to_physical_window: dict[int, tuple[int, int]],
+    comp_capacity_by_schedule_qpu: dict[int, int] | None,
+    network: NetworkGraph,
+    link_selector: LinkSelector,
+) -> tuple[list[CleanedStatement], int, list[PlacementSwap]]:
+    """Lower one route plan into distributed statements.
+
+    Raises:
+        ValueError: If the plan has no route or cannot be built.
+    """
+    if plan.infeasible_reason is not None:
+        raise ValueError(plan.infeasible_reason)
+    if plan.strategy is RouteStrategy.ENTANGLEMENT_SWAP:
+        # The data operands stay where they are, so the swapped pair joins
+        # them directly: no rswap is emitted and no computation slot on the
+        # intermediary is used.
+        return _build_remote_gate_statements_on_pair(
+            statement=statement,
+            mapped_node=mapped_node,
+            network_qubit_a=_circuit_qubit_to_physical_qubit(gate_qubits[0]),
+            network_qubit_b=_circuit_qubit_to_physical_qubit(gate_qubits[1]),
+            gate_qubits=gate_qubits,
+            network=network,
+            raw_comm_pair=(plan.links[0][0], plan.links[-1][1]),
+            local_paths=(list(plan.local_paths[0]), list(plan.local_paths[1])),
+            swap_links=plan.links,
+        )
+    if plan.moving_operand_idx is None:
+        raise RuntimeError("A movement route plan must name its operand.")
+    return _build_routed_remote_gate_statements(
+        statement=statement,
+        mapped_node=mapped_node,
+        gate_qubits=gate_qubits,
+        circuit_qubit_to_physical_window=circuit_qubit_to_physical_window,
+        comp_capacity_by_schedule_qpu=comp_capacity_by_schedule_qpu,
+        network=network,
+        moving_operand_idx=plan.moving_operand_idx,
+        route_qpu_ids=list(plan.qpu_path),
+        link_selector=link_selector,
+    )
+
+
 def _build_routed_remote_gate_statements(
     statement: CleanedQuantumGate,
     mapped_node: ast.Statement,
@@ -251,17 +455,13 @@ def _build_routed_remote_gate_statements(
     comp_capacity_by_schedule_qpu: dict[int, int] | None,
     network: NetworkGraph,
     moving_operand_idx: int,
+    route_qpu_ids: list[int],
     link_selector: LinkSelector,
 ) -> tuple[list[CleanedStatement], int, list[PlacementSwap]]:
     """Build statements for a routed remote gate via intermediary QPUs."""
     moving_gate_qubit = gate_qubits[moving_operand_idx]
     static_gate_qubit = gate_qubits[1 - moving_operand_idx]
-    moving_network_qubit = _circuit_qubit_to_physical_qubit(moving_gate_qubit)
     static_network_qubit = _circuit_qubit_to_physical_qubit(static_gate_qubit)
-    route_qpu_ids = network.get_qpu_route(
-        moving_network_qubit.qpu_id,
-        static_network_qubit.qpu_id,
-    )
     if len(route_qpu_ids) <= 2:
         raise ValueError(
             "Routed remote-gate execution requires at least one intermediary "

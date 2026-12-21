@@ -24,6 +24,7 @@ import re
 from collections import deque
 from collections.abc import Iterable
 from dataclasses import dataclass
+from typing import Literal, TypeAlias, get_args
 
 import matplotlib.pyplot as plt
 import networkx as nx
@@ -33,6 +34,62 @@ REMOTE_GATE_EBIT_COST = 1
 
 REMOTE_SWAP_EBIT_COST = 2
 """E-bit pairs consumed by one remote swap (two state teleportations)."""
+
+ENTANGLEMENT_SWAP_EBIT_COST = 1
+"""Extra e-bit pairs one entanglement swap adds to the gate it supplies.
+
+A swap consumes two elementary pairs and delivers one end-to-end pair. The
+remote gate consuming that pair is already charged `REMOTE_GATE_EBIT_COST`
+for it, so the swap adds the difference: one further elementary pair.
+"""
+
+RemoteRouting: TypeAlias = Literal["movement", "entanglement_swap"]
+"""Policy for remote gates between QPUs that share no physical link.
+
+``"movement"`` moves one operand next to the other with remote swaps, then
+runs a direct remote gate. ``"entanglement_swap"`` additionally considers a
+Bell pair swapped through one intermediary QPU, which leaves both operands in
+place, and uses it when it needs strictly fewer elementary pairs than moving;
+otherwise it behaves like ``"movement"``.
+"""
+
+
+def validate_remote_routing(remote_routing: str) -> None:
+    """Reject an unknown remote-routing policy.
+
+    Args:
+        remote_routing: The policy name to check.
+
+    Raises:
+        ValueError: If the name is not a known policy.
+    """
+    if remote_routing not in get_args(RemoteRouting):
+        raise ValueError(
+            f"Unknown remote_routing {remote_routing!r}; expected one of "
+            f"{get_args(RemoteRouting)}."
+        )
+
+
+def remote_routing_options(
+    remote_routing: RemoteRouting,
+) -> dict[str, RemoteRouting]:
+    """Return the keyword arguments that select a routing policy's prices.
+
+    The default policy needs none. Leaving the keyword out in that case
+    keeps cost accessors that predate routing policies working, for example
+    a ``NetworkGraph`` subclass that overrides ``remote_gate_ebit_cost``
+    with its original two-argument signature.
+
+    Args:
+        remote_routing: The routing policy in effect.
+
+    Returns:
+        ``{}`` for the default policy, otherwise
+        ``{"remote_routing": remote_routing}``.
+    """
+    if remote_routing == "movement":
+        return {}
+    return {"remote_routing": remote_routing}
 
 
 @dataclass(frozen=True, slots=True)
@@ -344,6 +401,163 @@ class NetworkGraph:
             ),
         )
 
+    def get_entanglement_swap_options(
+        self, qubit_a: PhysicalQubit, qubit_b: PhysicalQubit
+    ) -> list[
+        tuple[
+            int,
+            tuple[
+                tuple[PhysicalQubit, PhysicalQubit],
+                tuple[PhysicalQubit, PhysicalQubit],
+            ],
+            tuple[list[PhysicalQubit], list[PhysicalQubit]],
+        ]
+    ]:
+        """Return two-hop entanglement-swap options sorted by cost.
+
+        An option joins the two data qubits' QPUs through one intermediary
+        QPU using one elementary link on each side: ``(comm_a, mid_a)`` and
+        ``(mid_b, comm_b)``. The intermediary Bell-measures ``mid_a`` and
+        ``mid_b``, which leaves ``comm_a`` and ``comm_b`` sharing one Bell
+        pair. An option is only reported when every requirement holds:
+
+        - both elementary links are remote edges between communication
+          qubits, so each link has to supply only one pair;
+        - ``mid_a`` and ``mid_b`` are distinct communication qubits of the
+          same intermediary QPU joined by a local edge, which is what lets
+          that QPU perform the Bell measurement;
+        - each data qubit reaches its own communication qubit along
+          computation qubits only.
+
+        No computation qubit of the intermediary takes part.
+
+        Args:
+            qubit_a: The first computation qubit.
+            qubit_b: The second computation qubit, on a different QPU.
+
+        Returns:
+            Ranked ``(cost, (link_a, link_b), (path_a, path_b))`` options,
+            where ``cost`` counts the local swaps needed to bring both data
+            qubits next to their communication qubits. Sorted by increasing
+            cost and deterministic label tie-breakers. Empty when no
+            intermediary can perform the swap.
+
+        Raises:
+            ValueError: If the qubits share a QPU or are not both computation
+                qubits.
+        """
+        if qubit_a.qpu_id == qubit_b.qpu_id:
+            raise ValueError(
+                "Qubits must be on different QPUs to find entanglement-swap "
+                "options."
+            )
+        if not qubit_a.is_computation or not qubit_b.is_computation:
+            raise ValueError(
+                "Both qubits must be computation qubits to find "
+                "entanglement-swap options."
+            )
+
+        local_graph = self._local_only_graph()
+        data_paths_a = self._data_paths_to_comm_qubits(qubit_a, local_graph)
+        data_paths_b = self._data_paths_to_comm_qubits(qubit_b, local_graph)
+
+        options = []
+        for link_a, link_b in self._entanglement_swap_links(
+            qubit_a.qpu_id, qubit_b.qpu_id
+        ):
+            option_a = data_paths_a.get(link_a[0])
+            option_b = data_paths_b.get(link_b[1])
+            if option_a is None or option_b is None:
+                continue
+            cost_a, path_a = option_a
+            cost_b, path_b = option_b
+            options.append(
+                (
+                    cost_a + cost_b,
+                    (link_a, link_b),
+                    (path_a, path_b),
+                )
+            )
+        return sorted(
+            options,
+            key=lambda item: (
+                item[0],
+                item[1][0][0].label,
+                item[1][0][1].label,
+                item[1][1][0].label,
+                item[1][1][1].label,
+            ),
+        )
+
+    def supports_entanglement_swap(self, qpu_a: int, qpu_b: int) -> bool:
+        """Return whether one intermediary QPU can swap a pair between two.
+
+        True when some third QPU has one link to each of the two QPUs and a
+        local coupling between its two link qubits, so it can Bell-measure
+        them. This is a QPU-level check: whether a particular data qubit can
+        reach the link is decided by
+        [get_entanglement_swap_options][memq_dqc.network.network_graph.NetworkGraph.get_entanglement_swap_options].
+
+        Args:
+            qpu_a: First QPU ID.
+            qpu_b: Second QPU ID.
+
+        Returns:
+            True when a two-hop entanglement swap is possible.
+        """
+        if qpu_a == qpu_b:
+            return False
+        return bool(self._entanglement_swap_links(qpu_a, qpu_b))
+
+    def _entanglement_swap_links(
+        self, qpu_a: int, qpu_b: int
+    ) -> list[
+        tuple[
+            tuple[PhysicalQubit, PhysicalQubit],
+            tuple[PhysicalQubit, PhysicalQubit],
+        ]
+    ]:
+        """Return link pairs that swap a Bell pair between two QPUs.
+
+        Each entry is ``((comm_a, mid_a), (mid_b, comm_b))``: one remote link
+        from ``qpu_a`` into an intermediary QPU and one from it to ``qpu_b``,
+        whose intermediary ends are two locally coupled communication qubits.
+        """
+        endpoint_qpu_ids = {qpu_a, qpu_b}
+        link_pairs = []
+        for mid_a, mid_b, data in self._graph.edges(data=True):
+            if data.get("connection_type") != "local":
+                continue
+            if not (mid_a.is_communication and mid_b.is_communication):
+                continue
+            if (
+                mid_a.qpu_id != mid_b.qpu_id
+                or mid_a.qpu_id in endpoint_qpu_ids
+            ):
+                continue
+            # The coupling is undirected: either end may face ``qpu_a``.
+            for near, far in ((mid_a, mid_b), (mid_b, mid_a)):
+                for comm_a in self._remote_comm_neighbors(near):
+                    if comm_a.qpu_id != qpu_a:
+                        continue
+                    for comm_b in self._remote_comm_neighbors(far):
+                        if comm_b.qpu_id != qpu_b:
+                            continue
+                        link_pairs.append(((comm_a, near), (far, comm_b)))
+        return link_pairs
+
+    def _remote_comm_neighbors(
+        self, comm_qubit: PhysicalQubit
+    ) -> list[PhysicalQubit]:
+        """Return communication qubits joined to one by a remote edge."""
+        return [
+            neighbor
+            for neighbor in self._graph.neighbors(comm_qubit)
+            if neighbor.is_communication
+            and self._graph.edges[comm_qubit, neighbor].get("connection_type")
+            == "remote"
+        ]
+
     def get_qpu_route(
         self,
         source_qpu_id: int,
@@ -421,6 +635,8 @@ class NetworkGraph:
         self,
         qpu_a: int,
         qpu_b: int,
+        *,
+        remote_routing: RemoteRouting = "movement",
     ) -> int:
         """Return minimum raw e-bit pairs for a remote gate between two QPUs.
 
@@ -428,15 +644,22 @@ class NetworkGraph:
         costs a remote swap per intermediary, and a remote swap is two pairs,
         so a route through ``k`` intermediaries costs ``1 + 2k``.
 
+        Under ``remote_routing="entanglement_swap"`` a Bell pair swapped
+        through one intermediary is also priced, at two pairs: one on each
+        link, with the operands left in place. The cheaper route is returned,
+        so the result never exceeds the ``"movement"`` cost.
+
         Args:
             qpu_a: First QPU ID.
             qpu_b: Second QPU ID.
+            remote_routing: Routing policy whose routes are priced.
 
         Returns:
             Minimum required e-bit pairs.
 
         Raises:
-            ValueError: If no routed remote-gate path is available.
+            ValueError: If no route for a remote gate is available under the
+                policy.
         """
         if qpu_a == qpu_b:
             return 0
@@ -448,17 +671,23 @@ class NetworkGraph:
             except ValueError:
                 continue
 
-        if not route_options:
+        costs = [
+            REMOTE_GATE_EBIT_COST
+            + (REMOTE_SWAP_EBIT_COST * _route_length(path))
+            for path in route_options
+        ]
+        if (
+            remote_routing == "entanglement_swap"
+            and self.supports_entanglement_swap(qpu_a, qpu_b)
+        ):
+            costs.append(REMOTE_GATE_EBIT_COST + ENTANGLEMENT_SWAP_EBIT_COST)
+
+        if not costs:
             raise ValueError(
                 "No routed remote-gate path found between QPUs "
                 f"{qpu_a} and {qpu_b}."
             )
-
-        return min(
-            REMOTE_GATE_EBIT_COST
-            + (REMOTE_SWAP_EBIT_COST * _route_length(path))
-            for path in route_options
-        )
+        return min(costs)
 
     def remote_swap_ebit_cost(
         self,
