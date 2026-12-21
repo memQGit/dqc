@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Cat-entanglement statement builders for distributed DAG construction."""
+"""Entanglement statement builders for distributed DAG construction."""
 
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ from memq_dqc.circuit.dag.remap import (
     _physical_to_circuit_qubit,
     _to_ast_qubit_ref,
 )
+from memq_dqc.circuit.entanglement_swap import validate_swap_operands
 from memq_dqc.network import PhysicalQubit
 from memq_dqc.preprocessing.qasm.ast_utils import clone_statement_node
 from memq_dqc.preprocessing.qasm.types import CircuitQubit, CleanedQuantumGate
@@ -82,3 +83,40 @@ def _build_entanglement_statements(
         qubits=gate_qubits,
     )
     return cat_ent_gate, cat_disent_gate
+
+
+def _build_entanglement_swap_statement(
+    data_qubits: Sequence[CircuitQubit],
+    links: Sequence[tuple[PhysicalQubit, PhysicalQubit]],
+) -> CleanedQuantumGate:
+    """Build the ``eswap`` statement that supplies one swapped Bell pair.
+
+    Args:
+        data_qubits: Operands of the remote gate the delivered pair is for.
+        links: The two elementary links in path order, ``(comm_a, mid_a)``
+            then ``(mid_b, comm_b)``.
+
+    Returns:
+        The ``eswap`` statement. See ``memq_dqc.circuit.entanglement_swap``
+        for its operand layout and protocol.
+    """
+    comm_qubits = [
+        _physical_to_circuit_qubit(qubit) for link in links for qubit in link
+    ]
+    gate_qubits = [*data_qubits, *comm_qubits]
+    validate_swap_operands(gate_qubits)
+    node = clone_statement_node(
+        ast.QuantumGate(
+            modifiers=[],
+            name=ast.Identifier("eswap"),
+            arguments=[],
+            qubits=[_to_ast_qubit_ref(qubit) for qubit in gate_qubits],
+        )
+    )
+    return CleanedQuantumGate(
+        statement_type=ast.QuantumGate,
+        node=node,
+        is_op=True,
+        name="eswap",
+        qubits=gate_qubits,
+    )

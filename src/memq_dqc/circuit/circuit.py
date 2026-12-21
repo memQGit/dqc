@@ -28,6 +28,7 @@ from memq_dqc.circuit.dag.distributed import (
     count_remote_gates,
 )
 from memq_dqc.circuit.dag.remap import _circuit_qubit_to_physical_qubit
+from memq_dqc.circuit.entanglement_swap import swap_supplied_catents
 from memq_dqc.circuit.op import Op
 from memq_dqc.preprocessing.qasm.cleaning import extract_cleaned_statements
 from memq_dqc.preprocessing.qasm.io import load_qasm_program
@@ -42,9 +43,10 @@ from memq_dqc.preprocessing.qasm.types import (
 if TYPE_CHECKING:
     from memq_dqc.builder.extract_utils import SwapOp
     from memq_dqc.network import NetworkGraph, PhysicalQubit
+    from memq_dqc.network.network_graph import RemoteRouting
     from memq_dqc.partition.partitioner import QPU
 
-_REMOTE_OP_NAMES = frozenset({"rcx", "rcp", "rcry", "rcz", "rswap"})
+_REMOTE_OP_NAMES = frozenset({"rcx", "rcp", "rcry", "rcz", "rswap", "eswap"})
 EbitPair: TypeAlias = tuple["PhysicalQubit", "PhysicalQubit"]
 EbitAssignment: TypeAlias = tuple[EbitPair, ...]
 EbitCandidatesByOpId: TypeAlias = dict[int, tuple[EbitAssignment, ...]]
@@ -283,6 +285,11 @@ class Circuit:
                 "The @memq.cat_proxy_x annotation is reserved for emitted "
                 "distributed circuits, not monolithic compiler inputs."
             )
+        if any(op.uses_swapped_pair for op in ops):
+            raise ValueError(
+                "The @memq.swapped_pair annotation is reserved for emitted "
+                "distributed circuits, not monolithic compiler inputs."
+            )
         self.mono = MonoCircuit(
             program=program,
             statements=statements,
@@ -303,6 +310,7 @@ class Circuit:
         comm_qubits_per_qpu: list[int] | None = None,
         ebit_assignment: bool = True,
         gate_group_op_ids: tuple[tuple[int, ...], ...] = (),
+        remote_routing: RemoteRouting = "movement",
     ) -> DistributedCircuit:
         """Populate the distributed representation for this circuit.
 
@@ -320,6 +328,9 @@ class Circuit:
                 viable e-bit pair candidates.
             gate_group_op_ids: Operation IDs for detected gate groups that may
                 share cat-entanglement in the emitted program.
+            remote_routing: How to execute a remote gate between QPUs that
+                share no physical link: ``"movement"`` or
+                ``"entanglement_swap"``.
 
         Returns:
             The populated distributed circuit representation.
@@ -335,8 +346,12 @@ class Circuit:
             comm_qubits_per_qpu=comm_qubits_per_qpu,
             ebit_assignment=ebit_assignment,
             gate_group_op_ids=gate_group_op_ids,
+            remote_routing=remote_routing,
         )
         ops = extract_ops(statements)
+        # Every swapped Bell pair must have exactly one consumer before any
+        # scheduler or cost report reads the operation stream.
+        swap_supplied_catents(ops)
         ebit_candidates_by_op_id = (
             None
             if ebit_assignment

@@ -35,6 +35,7 @@ from memq_dqc.builder.extract_utils import (
 )
 from memq_dqc.circuit.op import Op
 from memq_dqc.network.network_graph import (
+    ENTANGLEMENT_SWAP_EBIT_COST,
     REMOTE_GATE_EBIT_COST,
     REMOTE_SWAP_EBIT_COST,
 )
@@ -48,6 +49,7 @@ logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from memq_dqc.circuit import Circuit, DistributedCircuit
+    from memq_dqc.network.network_graph import RemoteRouting
     from memq_dqc.partition.partitioner import (
         PartitionSchedule,
         PartitionWindows,
@@ -99,6 +101,7 @@ def extract_distributed_circuit(
     group_gates: bool = True,
     max_group_size: int | None = None,
     group_size_profile: SchedulerHardwareProfile | None = None,
+    remote_routing: RemoteRouting = "movement",
     verbosity: Literal["quiet", "info", "debug"] = "quiet",
 ) -> ast.Program:
     """Extract distributed circuit from partitioning assignment.
@@ -117,6 +120,10 @@ def extract_distributed_circuit(
             the EPR lifetime. When omitted the EPR-lifetime cap is disabled
             and groups are bounded only by gate compatibility and any explicit
             ``max_group_size``.
+        remote_routing: How to execute a remote gate between QPUs that share
+            no physical link: ``"movement"`` (the default) or
+            ``"entanglement_swap"``, which also considers a Bell pair swapped
+            through one intermediary QPU and requires ``ebit_assignment``.
         verbosity: Logging verbosity for this workflow call.
 
     Returns:
@@ -198,6 +205,7 @@ def extract_distributed_circuit(
             network=partitioner.network,
             ebit_assignment=ebit_assignment,
             gate_group_op_ids=gate_group_op_ids,
+            remote_routing=remote_routing,
         )
         logger.debug(
             "Built distributed circuit in %.3fs.",
@@ -321,6 +329,12 @@ def _exact_entanglement_cost(distributed: DistributedCircuit) -> float:
     always costs `REMOTE_SWAP_EBIT_COST` pairs, counted directly from
     each emitted ``rswap``.
 
+    An entanglement swap generates two elementary pairs and hands one
+    end-to-end pair to the ``catent`` that follows it, which generates none
+    of its own. That ``catent`` is still charged its one pair above, so each
+    ``eswap`` adds only the remaining `ENTANGLEMENT_SWAP_EBIT_COST`. The
+    total is the number of elementary pairs generated.
+
     Raises:
         ValueError: If a cat-entanglement pair is malformed or unmatched.
     """
@@ -331,6 +345,8 @@ def _exact_entanglement_cost(distributed: DistributedCircuit) -> float:
             continue
         if statement.name == "rswap":
             exact_cost += float(REMOTE_SWAP_EBIT_COST)
+        elif statement.name == "eswap":
+            exact_cost += float(ENTANGLEMENT_SWAP_EBIT_COST)
         elif statement.name == "catent":
             if pending_catent is not None:
                 pending_index, _, _ = pending_catent

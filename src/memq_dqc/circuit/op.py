@@ -24,6 +24,7 @@ from memq_dqc.network import PhysicalQubit
 from memq_dqc.preprocessing.qasm.types import CircuitQubit
 
 CAT_PROXY_X_ANNOTATION = "memq.cat_proxy_x"
+SWAPPED_PAIR_ANNOTATION = "memq.swapped_pair"
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +62,20 @@ class Op:
         )
 
     @property
+    def uses_swapped_pair(self) -> bool:
+        """Return whether this ``catent`` consumes a swap-delivered pair.
+
+        Such a ``catent`` generates no entanglement of its own: the
+        preceding ``eswap`` delivered the Bell pair on its communication
+        qubits. See
+        ``memq_dqc.circuit.entanglement_swap``.
+        """
+        return isinstance(self.node, ast.QuantumGate) and any(
+            annotation.keyword == SWAPPED_PAIR_ANNOTATION
+            for annotation in self.node.annotations
+        )
+
+    @property
     def is_two_qubit(self) -> bool:
         """Return True when the operation acts on two qubits.
 
@@ -87,7 +102,8 @@ class Op:
         Returns:
             ``None`` for non-remote operations. For remote two-qubit gates,
             returns one pair of physical communication qubits. For ``rswap``,
-            returns two physical communication-qubit pairs.
+            returns two physical communication-qubit pairs. For ``eswap``,
+            returns the two elementary pairs it consumes.
 
         Raises:
             ValueError: If a remote operation does not contain the expected
@@ -96,7 +112,7 @@ class Op:
         if not self.is_remote:
             return None
 
-        expected_pairs = 2 if self.name == "rswap" else 1
+        expected_pairs = 2 if self.name in {"rswap", "eswap"} else 1
         expected_qubits = 2 + (2 * expected_pairs)
         if len(self.qubits) != expected_qubits:
             raise ValueError(

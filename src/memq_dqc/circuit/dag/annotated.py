@@ -167,15 +167,17 @@ def _op_type(op: Op) -> str:
         op: The distributed operation to classify.
 
     Returns:
-        One of ``"remote_gate"``, ``"remote_swap"``, ``"epr_generation"``,
-        ``"disentangle"``, ``"local_swap"``, ``"measurement"``, or
-        ``"local_gate"``.
+        One of ``"remote_gate"``, ``"remote_swap"``,
+        ``"entanglement_swap"``, ``"epr_generation"``, ``"disentangle"``,
+        ``"local_swap"``, ``"measurement"``, or ``"local_gate"``.
     """
     name = op.name
     if name in _REMOTE_DATA_GATE_NAMES:
         return "remote_gate"
     if name == "rswap":
         return "remote_swap"
+    if name == "eswap":
+        return "entanglement_swap"
     if name == "catent":
         return "epr_generation"
     if name == "catdisent":
@@ -194,8 +196,9 @@ def _assign_group_ids(ops: list[Op]) -> dict[int, int | None]:
     ``catent`` opens a group that its remote data gates and the closing
     ``catdisent`` share. An ``rswap`` is teleportation-based rather than
     cat-entangled, so it never joins a group even when emitted inside an
-    open one. Operations outside any cat-entanglement region receive
-    ``None``.
+    open one. An ``eswap`` supplies the pair for the group that follows it
+    and is likewise never a member. Operations outside any cat-entanglement
+    region receive ``None``.
 
     Args:
         ops: Distributed operations in emitted order.
@@ -235,7 +238,7 @@ def _assign_group_ids(ops: list[Op]) -> dict[int, int | None]:
                 completed_groups.add(current_group)
             current_group = None
             current_control = None
-        elif op.name == "rswap":
+        elif op.name in {"rswap", "eswap"}:
             group_by_op_id[op.op_id] = None
         elif op.is_remote or op.cat_proxy_x:
             group_by_op_id[op.op_id] = current_group

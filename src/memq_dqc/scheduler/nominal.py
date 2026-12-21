@@ -89,7 +89,20 @@ def build_scheduling_instance(
 
     Returns:
         A validated [SchedulingInstance][memq_dqc.scheduler.instance.SchedulingInstance].
+
+    Raises:
+        NotImplementedError: If the circuit contains an entanglement swap.
     """
+    if any(op.name == "eswap" for op in distributed.ops):
+        # The instance schema describes each catent as one EPR demand on a
+        # physical link. A catent supplied by a swap has no such link, so
+        # exporting it would invent one for an external simulator to
+        # generate on. Refuse until the schema can express a supplied pair.
+        raise NotImplementedError(
+            "Scheduling instances cannot yet describe entanglement-swapped "
+            "Bell pairs. Compile with remote_routing='movement' to export "
+            "a scheduling instance."
+        )
     profile = _resolve_scheduler_hardware_profile(
         profile=options.hardware_profile,
         modality="trapped_ion.ba",

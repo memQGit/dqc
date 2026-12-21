@@ -41,8 +41,9 @@ from memq_dqc.circuit.dag.remap import (
 )
 from memq_dqc.circuit.dag.routing import (
     _build_remote_gate_statements,
-    _build_routed_remote_gate_statements,
     _is_non_routable_direct_remote_gate_error,
+    _lower_route_plan,
+    _route_plans,
 )
 from memq_dqc.circuit.dag.swap_builders import (
     PlacementSwap,
@@ -51,6 +52,7 @@ from memq_dqc.circuit.dag.swap_builders import (
     _validate_local_swap_pair,
 )
 from memq_dqc.circuit.op import CAT_PROXY_X_ANNOTATION, Op
+from memq_dqc.network.network_graph import validate_remote_routing
 from memq_dqc.preprocessing.qasm.ast_utils import clone_statement_node
 from memq_dqc.preprocessing.qasm.types import (
     CircuitQubit,
@@ -63,6 +65,7 @@ from memq_dqc.utils.common import window_op_map
 
 if TYPE_CHECKING:
     from memq_dqc.network import NetworkGraph
+    from memq_dqc.network.network_graph import RemoteRouting
     from memq_dqc.partition.partitioner import QPU
 
 _REMOTE_GATE_NAMES = frozenset({"rcx", "rcp", "rcry", "rcz", "rswap"})
@@ -121,6 +124,7 @@ def _build_remote_or_routed_gate_statements(
     comp_capacity_by_schedule_qpu: dict[int, int] | None,
     network: NetworkGraph,
     link_selector: LinkSelector,
+    remote_routing: RemoteRouting = "movement",
 ) -> tuple[list[CleanedStatement], int, list[PlacementSwap]]:
     """Build a direct remote gate, or fall back to routed execution."""
     network_qubit_a = _circuit_qubit_to_physical_qubit(gate_qubits[0])
@@ -139,15 +143,21 @@ def _build_remote_or_routed_gate_statements(
     except ValueError as direct_gate_error:
         direct_error = direct_gate_error
         # Some direct-gate failures should surface immediately; the rest get a
-        # second pass that tries routing either operand through intermediary
-        # QPUs.
+        # second pass that tries each route plan through intermediary QPUs
+        # in order of preference.
         if _is_non_routable_direct_remote_gate_error(direct_gate_error):
             raise direct_gate_error
 
     routed_error: ValueError | None = None
-    for moving_operand_idx in (0, 1):
+    for plan in _route_plans(
+        statement=statement,
+        gate_qubits=gate_qubits,
+        network=network,
+        remote_routing=remote_routing,
+    ):
         try:
-            return _build_routed_remote_gate_statements(
+            return _lower_route_plan(
+                plan,
                 statement=statement,
                 mapped_node=mapped_node,
                 gate_qubits=gate_qubits,
@@ -156,7 +166,6 @@ def _build_remote_or_routed_gate_statements(
                 ),
                 comp_capacity_by_schedule_qpu=comp_capacity_by_schedule_qpu,
                 network=network,
-                moving_operand_idx=moving_operand_idx,
                 link_selector=link_selector,
             )
         except ValueError as route_err:
@@ -216,6 +225,7 @@ def build_distributed_statements(
     comm_qubits_per_qpu: list[int] | None = None,
     ebit_assignment: bool = True,
     gate_group_op_ids: tuple[tuple[int, ...], ...] = (),
+    remote_routing: RemoteRouting = "movement",
 ) -> tuple[list[CleanedStatement], int]:
     """Build distributed program statements with remote operations.
 
@@ -238,13 +248,31 @@ def build_distributed_statements(
             communication-qubit operands and declarations.
         gate_group_op_ids: Operation IDs for detected gate groups that may
             share cat-entanglement in the emitted program.
+        remote_routing: How to execute a remote gate between QPUs that share
+            no physical link. ``"movement"`` moves one operand next to the
+            other with remote swaps. ``"entanglement_swap"`` also considers
+            a Bell pair swapped through one intermediary QPU, which leaves
+            both operands in place, and uses it when it needs strictly fewer
+            elementary pairs; otherwise it falls back to movement. A gate on
+            a swapped pair is emitted on its own and never joins a gate
+            group.
 
     Returns:
         The updated cleaned statements and the number of inserted local swaps.
 
     Raises:
-        ValueError: If window, schedule, or swap dimensions are invalid.
+        ValueError: If window, schedule, or swap dimensions are invalid, if
+            ``remote_routing`` is unknown, or if ``"entanglement_swap"`` is
+            combined with deferred e-bit assignment.
     """
+    validate_remote_routing(remote_routing)
+    if remote_routing == "entanglement_swap" and not ebit_assignment:
+        raise ValueError(
+            "remote_routing='entanglement_swap' requires ebit_assignment="
+            "True: a swapped Bell pair is bound to specific communication "
+            "qubits when it is emitted, so its assignment cannot be "
+            "deferred to the scheduler."
+        )
     if network is None:
         raise ValueError(
             "Network graph is required to build distributed circuits."
@@ -374,6 +402,7 @@ def build_distributed_statements(
                 comp_capacity_by_schedule_qpu=(comp_capacity_by_schedule_qpu),
                 network=network,
                 link_selector=link_selector,
+                remote_routing=remote_routing,
             )
             if (
                 active_gate_group is not None

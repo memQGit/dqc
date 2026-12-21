@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from typing import TypeAlias
 
 from memq_dqc.circuit import DistributedCircuit, Op
+from memq_dqc.circuit.entanglement_swap import swap_supplied_catents
 from memq_dqc.network import PhysicalQubit
 from memq_dqc.scheduler.schedule import (
     DEFAULT_SCHEDULER_ENTANGLEMENT_PROFILE,
@@ -220,6 +221,9 @@ class BaseDESLinkScheduler(BaseScheduler):
         self._reserved_link_counts: dict[tuple[str, str], int] = {}
         self._remote_requests: dict[int, _RemoteRequest] = {}
         self._remote_ops_with_catent: set[int] = set()
+        self._swap_supplied_catents: dict[int, int] = {}
+        self._swapped_pair_expiry: dict[int, float] = {}
+        self._delivered_pair_qubits: dict[int, tuple[str, str]] = {}
         self._scheduled_records: list[tuple[float, int, ScheduleEvent]] = []
         self._event_sequence = 0
         self._record_sequence = 0
@@ -299,6 +303,24 @@ class BaseDESLinkScheduler(BaseScheduler):
         self._remote_ops_with_catent = _remote_ops_with_catent_setup(
             self.distributed_circuit
         )
+        self._swap_supplied_catents = swap_supplied_catents(
+            [self._op_by_id[op_id] for op_id in sorted(self._op_by_id)]
+        )
+        self._swapped_pair_expiry = {}
+        self._delivered_pair_qubits = {}
+        if (
+            self._swap_supplied_catents
+            and self.timing_model.epr_lifetime
+            < self.timing_model.entanglement_swap_time
+        ):
+            raise ValueError(
+                "This circuit uses entanglement-swapped Bell pairs, but an "
+                f"EPR lifetime of {self.timing_model.epr_lifetime:.3g} is "
+                "shorter than the "
+                f"{self.timing_model.entanglement_swap_time:.3g} one swap "
+                "takes, so no swapped pair can outlive its own swap. Raise "
+                "epr_lifetime or compile with remote_routing='movement'."
+            )
         (
             self._qubit_timers,
             self._qubit_order,
@@ -362,7 +384,9 @@ class BaseDESLinkScheduler(BaseScheduler):
     def _schedule_ready_operation(self, op: Op) -> None:
         """Schedule one ready local op or issue a remote request."""
         if _is_catent_operation(op):
-            if len(op.qubits) > 2:
+            if op.op_id in self._swap_supplied_catents:
+                self._schedule_swap_supplied_catent(op)
+            elif len(op.qubits) > 2:
                 self._schedule_entangled_operation_request(
                     op,
                     _catent_ebit_labels(op),
@@ -382,16 +406,7 @@ class BaseDESLinkScheduler(BaseScheduler):
         if owner is not None and (
             op.cat_proxy_x or op.is_remote or op.name == "catdisent"
         ):
-            request = self._remote_requests.get(owner)
-            if request is None:
-                raise ValueError(
-                    f"Cat group {owner} has no selected EPR assignment."
-                )
-            comm_qubits = tuple(
-                qubit
-                for link_request in request.link_requests.values()
-                for qubit in link_request.link_qubits
-            )
+            comm_qubits = self._cat_group_comm_qubits(owner)
             op_labels, cat_proxy_qubits = _bound_cat_group_qubits(
                 op, self._op_by_id[owner].qubits[0], comm_qubits
             )
@@ -420,6 +435,75 @@ class BaseDESLinkScheduler(BaseScheduler):
         for qubit in op_labels:
             self._qubit_timers[qubit] = scheduled_op.end_time
         self._enqueue_event(scheduled_op.end_time, _OP_COMPLETE, op.op_id)
+
+    def _schedule_swap_supplied_catent(self, op: Op) -> None:
+        """Start a ``catent`` on the Bell pair its ``eswap`` delivered.
+
+        The pair already exists, so no link is requested and no entanglement
+        generation is recorded. The pair is consumed here exactly once.
+
+        Raises:
+            RuntimeError: If the delivered pair has expired. A swap is only
+                started when its pair will outlive it, so this indicates a
+                scheduler bug rather than an unsatisfiable profile.
+        """
+        op_labels = self._op_qubits[op.op_id]
+        start_time = max(
+            (self._qubit_timers[qubit] for qubit in op_labels),
+            default=0.0,
+        )
+        source_op_id = self._swap_supplied_catents[op.op_id]
+        expires_at = self._swapped_pair_expiry.pop(source_op_id)
+        if start_time > expires_at:
+            raise RuntimeError(
+                f"The Bell pair delivered by eswap {source_op_id} expired at "
+                f"t={expires_at:.3g}, before catent {op.op_id} consumed it "
+                f"at t={start_time:.3g}."
+            )
+
+        # Later members of the cat block act on these communication qubits.
+        # No link request exists for them: nothing is generated here.
+        self._delivered_pair_qubits[op.op_id] = (op_labels[2], op_labels[3])
+        scheduled_op = ScheduledOperation(
+            op_id=op.op_id,
+            statement_id=op.statement_id,
+            name=op.name,
+            qubits=op_labels,
+            start_time=start_time,
+            duration=_operation_duration(op, self.timing_model),
+            is_remote=op.is_remote,
+        )
+        self._record_scheduled_event(scheduled_op)
+        for qubit in op_labels:
+            self._qubit_timers[qubit] = scheduled_op.end_time
+        self._enqueue_event(scheduled_op.end_time, _OP_COMPLETE, op.op_id)
+
+    def _cat_group_comm_qubits(self, catent_op_id: int) -> tuple[str, ...]:
+        """Return the communication qubits one cat block is entangled on.
+
+        Args:
+            catent_op_id: Op id of the block's ``catent``.
+
+        Returns:
+            The qubits of the pair an ``eswap`` delivered to the block, or
+            of the link(s) the block's own request generated on.
+
+        Raises:
+            ValueError: If the block has neither.
+        """
+        delivered_pair = self._delivered_pair_qubits.get(catent_op_id)
+        if delivered_pair is not None:
+            return delivered_pair
+        request = self._remote_requests.get(catent_op_id)
+        if request is None:
+            raise ValueError(
+                f"Cat group {catent_op_id} has no selected EPR assignment."
+            )
+        return tuple(
+            qubit
+            for link_request in request.link_requests.values()
+            for qubit in link_request.link_qubits
+        )
 
     def _schedule_remote_request(self, op: Op) -> None:
         """Create one remote request and queue its initial link events."""
@@ -873,6 +957,25 @@ class BaseDESLinkScheduler(BaseScheduler):
         ):
             return
 
+        if request.op.name == "eswap":
+            # Swapping does not refresh the memories holding the delivered
+            # pair: it is as old as the older pair it is made from.
+            delivered_pair_expiry = (
+                min(
+                    link_request.ready_time
+                    for link_request in request.link_requests.values()
+                    if link_request.ready_time is not None
+                )
+                + self.timing_model.epr_lifetime
+            )
+            swap_end_time = event.time + _operation_duration(
+                request.op, self.timing_model
+            )
+            if swap_end_time > delivered_pair_expiry:
+                self._defer_swap_until_pairs_are_fresh(request, event.op_id)
+                return
+            self._swapped_pair_expiry[event.op_id] = delivered_pair_expiry
+
         for link_request in request.link_requests.values():
             self._record_link_event(
                 link_request,
@@ -901,6 +1004,36 @@ class BaseDESLinkScheduler(BaseScheduler):
             return
         for link_request in request.link_requests.values():
             self._release_link_and_promote(link_request.link_key, event.time)
+
+    def _defer_swap_until_pairs_are_fresh(
+        self,
+        request: _RemoteRequest,
+        op_id: int,
+    ) -> None:
+        """Hold back a swap whose delivered pair would expire before use.
+
+        Both elementary pairs are alive, but the older one would die before
+        the swap completes, so the delivered pair could never be consumed.
+        The swap is not started. Each held pair is left to expire through
+        the ordinary path, which discards it and regenerates the link; the
+        swap is reconsidered whenever a regenerated pair becomes ready.
+
+        Args:
+            request: The swap's pending link request.
+            op_id: Op id of the swap.
+        """
+        request.start_enqueued = False
+        for link_key, link_request in request.link_requests.items():
+            if link_request.ready_time is None:
+                continue
+            # The pair that completed the set was never given an expiry
+            # event. A repeated event for the others is ignored.
+            self._enqueue_event(
+                link_request.ready_time + self.timing_model.epr_lifetime,
+                _EPR_EXPIRE,
+                op_id,
+                link_key=link_key,
+            )
 
     def _release_link_and_promote(
         self,

@@ -54,6 +54,7 @@ if TYPE_CHECKING:
 
     from memq_dqc.circuit import Circuit, DistributedCircuit
     from memq_dqc.network import NetworkGraph
+    from memq_dqc.network.network_graph import RemoteRouting
     from memq_dqc.partition.partitioner import (
         BasePartitioner,
         PartitionSchedule,
@@ -145,6 +146,7 @@ class Compiler:
         group_gates: bool = True,
         max_group_size: int | None = None,
         group_size_profile: SchedulerHardwareProfile | None = None,
+        remote_routing: RemoteRouting = "movement",
         verbosity: Literal["quiet", "info", "debug"] = "quiet",
     ) -> None:
         """Compile the circuit for the configured network.
@@ -166,13 +168,27 @@ class Compiler:
             group_size_profile: Scheduler hardware profile whose timing bounds
                 each gate group's duration to the EPR lifetime. When omitted
                 the EPR-lifetime cap is disabled.
+            remote_routing: How to execute a remote gate between QPUs that
+                share no physical link. ``"movement"`` (the default) moves
+                one operand next to the other with remote swaps.
+                ``"entanglement_swap"`` also considers a Bell pair swapped
+                through one intermediary QPU, which keeps both operands in
+                place, and uses it when it needs fewer elementary pairs;
+                otherwise it falls back to movement. Requires e-bit
+                assignment by the compiler.
             verbosity: Logging verbosity for this workflow call.
+
+        Raises:
+            ValueError: If ``remote_routing`` is unknown or
+                ``"entanglement_swap"`` is combined with
+                ``ebit_assignment=False``.
         """
         self._partitioner.run(
             ebit_assignment=ebit_assignment,
             group_gates=group_gates,
             max_group_size=max_group_size,
             group_size_profile=group_size_profile,
+            remote_routing=remote_routing,
             verbosity=verbosity,
         )
 

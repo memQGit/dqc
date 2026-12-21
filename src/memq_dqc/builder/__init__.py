@@ -28,6 +28,7 @@ from .extract_utils import (
 if TYPE_CHECKING:
     import openqasm3.ast as ast
 
+    from memq_dqc.network.network_graph import RemoteRouting
     from memq_dqc.partition import Partitioner
     from memq_dqc.scheduler.schedule import SchedulerHardwareProfile
 
@@ -39,6 +40,7 @@ def extract_distributed_circuit(
     group_gates: bool = True,
     max_group_size: int | None = None,
     group_size_profile: SchedulerHardwareProfile | None = None,
+    remote_routing: RemoteRouting = "movement",
     verbosity: Literal["quiet", "info", "debug"] = "quiet",
 ) -> ast.Program:
     """Extract a distributed OpenQASM program from a completed partitioner.
@@ -55,6 +57,10 @@ def extract_distributed_circuit(
         group_size_profile: Scheduler hardware profile whose timing bounds
             each gate group's duration to the EPR lifetime. When omitted the
             EPR-lifetime cap is disabled.
+        remote_routing: How to execute a remote gate between QPUs that share
+            no physical link: ``"movement"`` (the default) or
+            ``"entanglement_swap"``, which also considers a Bell pair swapped
+            through one intermediary QPU and requires ``ebit_assignment``.
         verbosity: Logging verbosity for this workflow call.
 
     Returns:
@@ -70,6 +76,7 @@ def extract_distributed_circuit(
         group_gates=group_gates,
         max_group_size=max_group_size,
         group_size_profile=group_size_profile,
+        remote_routing=remote_routing,
         verbosity=verbosity,
     )
 

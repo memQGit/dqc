@@ -34,6 +34,10 @@ from memq_dqc._logging import StepTimer, workflow_logging
 from memq_dqc.circuit import Circuit
 from memq_dqc.circuit.op import Op
 from memq_dqc.network import NetworkGraph
+from memq_dqc.network.network_graph import (
+    remote_routing_options,
+    validate_remote_routing,
+)
 from memq_dqc.preprocessing.qasm.io import (
     dump_qasm_program,
     load_qasm_program,
@@ -46,6 +50,7 @@ if TYPE_CHECKING:
     import networkx as nx
 
     from memq_dqc.circuit import DistributedCircuit
+    from memq_dqc.network.network_graph import RemoteRouting
     from memq_dqc.scheduler.schedule import SchedulerHardwareProfile
 
 
@@ -88,10 +93,21 @@ class BasePartitioner(ABC):
         self.network = network
         self.circuit = Circuit(program)
         self.seed = seed
+        # Set by ``Partitioner.run`` so cost estimates price the same routes
+        # the builder will emit.
+        self.remote_routing: RemoteRouting = "movement"
         self._reported_cost: float | None = None
         self._exact_cost: float | None = None
         self.schedule: PartitionSchedule | None = None
         self.windows: PartitionWindows | None = None
+
+    def _remote_gate_ebit_cost(self, qpu_a: int, qpu_b: int) -> int:
+        """Return the e-bit cost of one remote gate under the routing policy."""
+        return self.network.remote_gate_ebit_cost(
+            qpu_a,
+            qpu_b,
+            **remote_routing_options(self.remote_routing),
+        )
 
     @abstractmethod
     def run(self) -> None:
@@ -122,7 +138,12 @@ class BasePartitioner(ABC):
         ):
             return self._reported_cost
 
-        return _total_schedule_ebit_cost(schedule, windows, self.network)
+        return _total_schedule_ebit_cost(
+            schedule,
+            windows,
+            self.network,
+            remote_routing=self.remote_routing,
+        )
 
     @cost.setter
     def cost(self, value: float | None) -> None:
@@ -172,6 +193,7 @@ class Partitioner:
         self._distributed_group_size_profile: (
             SchedulerHardwareProfile | None
         ) = None
+        self._distributed_remote_routing: RemoteRouting = "movement"
 
     def run(
         self,
@@ -180,6 +202,7 @@ class Partitioner:
         group_gates: bool = True,
         max_group_size: int | None = None,
         group_size_profile: SchedulerHardwareProfile | None = None,
+        remote_routing: RemoteRouting = "movement",
         verbosity: Literal["quiet", "info", "debug"] = "quiet",
     ) -> None:
         """Run the configured partitioning algorithm.
@@ -197,13 +220,34 @@ class Partitioner:
             group_size_profile: Scheduler hardware profile whose timing bounds
                 each gate group's duration to the EPR lifetime. When omitted
                 the EPR-lifetime cap is disabled.
+            remote_routing: How to execute a remote gate between QPUs that
+                share no physical link. ``"movement"`` (the default) moves
+                one operand next to the other with remote swaps.
+                ``"entanglement_swap"`` also considers a Bell pair swapped
+                through one intermediary QPU, which keeps both operands in
+                place, and uses it when it needs fewer elementary pairs;
+                otherwise it falls back to movement. Requires e-bit
+                assignment by the compiler.
             verbosity: Logging verbosity for this workflow call.
 
         Updates:
             cost, schedule, and windows with the latest partitioning results.
+
+        Raises:
+            ValueError: If ``max_group_size`` is not positive, if
+                ``remote_routing`` is unknown, or if ``"entanglement_swap"``
+                is combined with ``ebit_assignment=False``.
         """
         if max_group_size is not None and max_group_size < 1:
             raise ValueError("max_group_size must be positive when provided.")
+        validate_remote_routing(remote_routing)
+        if remote_routing == "entanglement_swap" and ebit_assignment is False:
+            raise ValueError(
+                "remote_routing='entanglement_swap' requires ebit_assignment="
+                "True: a swapped Bell pair is bound to specific "
+                "communication qubits when it is emitted, so its assignment "
+                "cannot be deferred to the scheduler."
+            )
         self.circuit.distributed = None
         self._distributed_ebit_assignment = (
             True if ebit_assignment is None else ebit_assignment
@@ -211,6 +255,8 @@ class Partitioner:
         self._distributed_group_gates = group_gates
         self._distributed_max_group_size = max_group_size
         self._distributed_group_size_profile = group_size_profile
+        self._distributed_remote_routing = remote_routing
+        self._algorithm.remote_routing = remote_routing
         with workflow_logging(verbosity):
             timer = StepTimer()
             logger.info(
@@ -456,6 +502,7 @@ class Partitioner:
             group_gates=self._distributed_group_gates,
             max_group_size=self._distributed_max_group_size,
             group_size_profile=self._distributed_group_size_profile,
+            remote_routing=self._distributed_remote_routing,
             verbosity=verbosity,
         )
 
@@ -589,8 +636,14 @@ def _total_schedule_ebit_cost(
     schedule: PartitionSchedule,
     windows: PartitionWindows,
     network: NetworkGraph,
+    *,
+    remote_routing: RemoteRouting = "movement",
 ) -> float:
     """Return total routed e-bit usage implied by a schedule.
+
+    Remote gates are priced under ``remote_routing``. Inter-window qubit
+    movement and source-level swaps move states and are always priced as
+    remote swaps.
 
     Raises:
         ValueError: If the schedule needs a remote operation the network
@@ -654,7 +707,11 @@ def _total_schedule_ebit_cost(
                 total_cost += float(swap_cost)
                 continue
             total_cost += float(
-                remote_gate_ebit_cost(left_qpu_id, right_qpu_id)
+                remote_gate_ebit_cost(
+                    left_qpu_id,
+                    right_qpu_id,
+                    **remote_routing_options(remote_routing),
+                )
             )
 
         previous_assignment = current_assignment

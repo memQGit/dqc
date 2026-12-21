@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from memq_dqc.circuit import DistributedCircuit, Op
+from memq_dqc.circuit.entanglement_swap import swap_supplied_catents
 from memq_dqc.scheduler.schedule import (
     DEFAULT_SCHEDULER_ENTANGLEMENT_PROFILE,
     DEFAULT_SCHEDULER_MODALITY,
@@ -56,6 +57,7 @@ class FIFOScheduler(BaseScheduler):
         ops = self.distributed_circuit.ops
         op_by_id = {op.op_id: op for op in ops}
         group_owners = _catent_group_owners(ops)
+        swap_supplied = swap_supplied_catents(ops)
         group_comm_qubits: dict[int, tuple[str, ...]] = {}
         remote_ops_with_catent.update(
             op.op_id for op in ops if op.is_remote and op.op_id in group_owners
@@ -68,7 +70,18 @@ class FIFOScheduler(BaseScheduler):
             entanglement_events: list[EntanglementGeneration] = []
             cat_proxy_qubits: tuple[str, ...] = ()
             if _is_catent_operation(op):
-                if len(op.qubits) > 2:
+                if op.op_id in swap_supplied:
+                    # The preceding eswap delivered this pair. Generating
+                    # one here would count a pair on a link that does not
+                    # exist, so the catent only waits for its qubits.
+                    qubits = tuple(
+                        _physical_qubit_label(qubit) for qubit in op.qubits
+                    )
+                    start_time = max(
+                        (qubit_timers.get(qubit, 0.0) for qubit in qubits),
+                        default=0.0,
+                    )
+                elif len(op.qubits) > 2:
                     qubits = tuple(
                         _physical_qubit_label(qubit) for qubit in op.qubits
                     )
